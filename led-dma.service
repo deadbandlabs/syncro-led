@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright 2026 Deadband Inc.
+[Unit]
+Description=Syncro RGB status LED pattern engine (TIM1 + DMA)
+# Needs only /dev/mem: start as early as pid1 can
+DefaultDependencies=no
+After=systemd-journald.socket
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+# Picks up the U-Boot boot white at its current brightness
+# Stopping the service leaves the last pattern running
+ExecStart=/usr/bin/led-dma "breath 200 200 200 7000"
+RuntimeDirectory=led-dma
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=sysinit.target
