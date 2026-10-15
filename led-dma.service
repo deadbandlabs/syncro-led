@@ -11,7 +11,9 @@ Conflicts=shutdown.target
 [Service]
 # Picks up the U-Boot boot white at its current brightness
 # Stopping the service leaves the last pattern running
-ExecStart=/usr/bin/led-dma "breath 200 200 200 7000"
+ExecStart=/usr/bin/led-dma "blink #c8c8c8 7000 @40"
+# Run only when the CPU is otherwise idle
+CPUSchedulingPolicy=idle
 RuntimeDirectory=led-dma
 Restart=on-failure
 RestartSec=2

@@ -25,6 +25,7 @@ of [`led-dma.c`](led-dma.c).
 As a side benefit, this approach provides improved resolution: 13-bit duty at 20 kHz,
 with 1024 table steps per pattern period. This mainly avoids visible 8-bit stepping artifacts
 at the dim end in `ledtrig-pattern` which is limited to 0-255 brightness and 50 ms updates.
+Periods are quantised to 51.2 ms (1024 PWM periods).
 
 And some particular trade-offs:
 
@@ -35,32 +36,37 @@ And some particular trade-offs:
 
 ## Usage
 
-Write to `/run/led-dma/ctl`, where the newest pending line wins.
+Write to `/run/led-dma/ctl`, the newest pending line wins.
 
-Programs should open the FIFO `O_WRONLY | O_NONBLOCK`, write one line, and
-close: `ENXIO` means the daemon isn't running, `EAGAIN` means the buffer is
-full and the hint is dropped.
+Programs should open the FIFO with `O_WRONLY | O_NONBLOCK`, write one line, and
+close: `ENXIO` means the daemon is down (`ENOENT` once the unit is stopped),
+`EAGAIN` means the buffer is full and the hint is dropped.
 
 ```sh
 echo off > /run/led-dma/ctl
-echo 'solid 0 0 64' > /run/led-dma/ctl
-echo 'breath 200 200 200 7000' > /run/led-dma/ctl   # R G B [period ms]
-echo 'blink 0 0 128 2000' > /run/led-dma/ctl
+echo 'solid #000040' > /run/led-dma/ctl
+echo 'blink #c8c8c8 7000 @40' > /run/led-dma/ctl   # COLOR [period ms] [@edge %]
+echo 'blink3 #ff4000 1200' > /run/led-dma/ctl
+echo 'seq 2000:hue:#ff00ff 2000:hue:#00ffff' > /run/led-dma/ctl
 ```
 
-The period defaults to 1000 ms if omitted.
+Colors are `#rgb` or `#rrggbb` (`#` optional). The period defaults to 1000 ms if omitted.
 
-At startup the daemon plays `breath 200 200 200 7000`, or the command given as its
-argument (e.g. `led-dma 'solid 0 0 64'`). The last pattern keeps running after the
+At startup the daemon plays `blink #c8c8c8 7000 @40`, or the command given as its
+argument (e.g. `led-dma 'solid #000040'`). The last pattern keeps running after the
 daemon exits, until it is cleared or the board resets.
 
 `led-dma -d COMMAND` prints the table without touching hardware.
 `-k TIM1_HZ` overrides the TIM1 kernel clock (read from debugfs by default).
-`-w` switches the DMA to 32-bit transfers in case 16-bit writes to `TIM1_DMAR` do not work.
+`-e PCT` ramps square edges over `PCT`% of the period (default 2, 0 = hard edges);
+a trailing `@EDGE` overrides it per command.
 
-Available patterns: `solid`, `breath`, `pulse`, `blink`.
+Available patterns: `solid`, `blink`, `blink2`, `blink3`, `hue`.
 A new pattern starts at the phase matching the LED's current brightness, for smooth
 transitions.
+
+`seq MS:[SHAPE:]COLOR ...` plays each step's shape (default `solid`) for `MS` ms,
+once per step, and always starts at the first step. Up to 32 steps; `seq` can't nest.
 
 ## Build
 

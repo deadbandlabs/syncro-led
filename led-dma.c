@@ -3,57 +3,59 @@
 /*
  * led-dma: hardware-timed patterns for the Syncro RGB status LED
  *
- * TIM1 CH1-3 drive the LED as G, B, R. The LED is common anode, so the PWM
- * outputs are inverted. On every TIM1 update event, a DMA2 burst copies the
- * next {CCR1, CCR2, CCR3} entry of a circular table into the timer. This
- * means patterns run with no CPU, IRQ or kernel driver involvement, and this
- * process only rewrites the table and the repetition counter (step rate)
- * when a command arrives. The last pattern keeps running after exit until it
- * is explicitly cleared or the board resets.
+ * TIM1 CH1-3 drive the common-anode LED as G, B, R, with inverted outputs.
+ * On every TIM1 update, a DMA2 burst copies the next {CCR1, CCR2, CCR3}
+ * entry of a circular table into the timer. Patterns run with no CPU, IRQ or
+ * kernel driver involvement. This process only rewrites the table and the
+ * repetition counter (step rate) on a command. The last pattern keeps running
+ * after exit, until cleared or the board resets.
  *
- * Peripheral ownership is split between U-Boot, the kernel and this process,
- * see overlay/board/dts/parent-{u-boot,linux}.dtsi:
+ * Peripheral ownership between U-Boot, the kernel and this process
+ * (overlay/board/dts/parent-{u-boot,linux}.dtsi):
  *
  *  - TIM1: U-Boot starts the PWM via pwm-leds (dim white) and leaves it
  *    running. Linux has no LED device and never touches TIM1 or its pin mux.
- *    Therefore, the boot status is held until the first pattern starts.
+ *    The boot status holds until the first pattern starts.
  *
  *    pwm-stm32 must still stay bound, with no consumers. The stm32-timers
- *    MFD regmap enables TIM1_K around each register access and gates it
- *    after, and only the pwm probe holds a clock ref (one per channel U-Boot
- *    left enabled). The pwm node must not have pinctrl: pinctrl probes late
- *    (~1 s, after OP-TEE) and the device link defers pwm for that long,
- *    which freezes TIM1 and shows as a ~150 ms blip at kernel start.
+ *    MFD regmap gates TIM1_K after each register access. Only the pwm probe
+ *    holds a clock ref (one per channel U-Boot left enabled). The pwm node
+ *    must not have pinctrl. pinctrl probes late (~1 s, after OP-TEE), and the
+ *    device link defers pwm until then. That freezes TIM1, seen as a ~150 ms
+ *    blip at kernel start.
  *
- *    As a result, writes through /sys/class/pwm will clobber TIM1, and the
- *    pwm-stm32 suspend hook returns -EBUSY with channels on (syncro has
- *    SUSPEND=n).
+ *    Writes through /sys/class/pwm will clobber TIM1. The pwm-stm32 suspend
+ *    hook returns -EBUSY with channels on (syncro has SUSPEND=n).
  *
  *  - DMA2: disabled in the kernel DT. This process enables its clock in RCC.
  *
- *  - DMAMUX1: owned by the kernel for other peripherals, but with DMA1 as its
- *    only dma-master. stm32-dmamux then only allocates channels 0-7 (ch N
- *    feeds DMA1 stream N) and skips the mux reset. We use ch8, which feeds
- *    DMA2 stream 0.
+ *  - DMAMUX1: owned by the kernel for other peripherals, with DMA1 as its
+ *    only dma-master. stm32-dmamux then allocates only channels 0-7 (ch N
+ *    feeds DMA1 stream N) and skips the mux reset. We use ch8, feeding DMA2
+ *    stream 0.
  *
- *    Runtime PM gates the DMAMUX1 clock while idle. Clearing DMAMUX1EN with
- *    a pattern running showed routed requests keep flowing, so this can't
- *    freeze the LED. The clock is only needed for the C8CR write at setup.
+ *    Runtime PM gates the DMAMUX1 clock while idle. That can't freeze the
+ *    LED: clearing DMAMUX1EN mid-pattern left routed requests flowing. The
+ *    clock is only needed for the C8CR write at setup.
  *
- *  - Table: stored in the led_dma reserved-memory region at BUF_BASE. The
- *    region is no-map, so it sits outside System RAM and /dev/mem maps it
- *    uncached. This means DMA always sees the latest CPU writes.
+ *  - Table: in the no-map led_dma reserved-memory region at BUF_BASE. It sits
+ *    outside System RAM, and /dev/mem maps it uncached. DMA always sees the
+ *    latest CPU writes.
  *
- * Commands are read one per line from CTL_PATH, where the newest wins and
- * older pending lines are dropped:
+ * Commands are read one per line from CTL_PATH. The newest wins and older
+ * pending lines are dropped:
  *
  *   off
- *   SHAPE R G B [PERIOD_MS]      SHAPE: solid, breath, pulse, blink
+ *   SHAPE COLOR [MS] [@EDGE]
+ *   seq MS:[SHAPE:]COLOR ... [@EDGE]
  *
- * R G B set each channel's peak duty (0-255). Gamma is applied to the
- * shape's brightness curve, not the color.
+ * COLOR (#rgb or #rrggbb) sets each channel's peak duty. @EDGE ramps edges
+ * over that % of the period. Gamma applies to the shape's brightness curve.
  */
 
+#define _FILE_OFFSET_BITS 64	/* BUF_BASE is above INT32_MAX */
+
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -79,27 +81,17 @@
 #define RCC_DMA2EN		(1u << 1)
 #define RCC_DMAMUX1EN		(1u << 2)
 
-/* include/linux/mfd/stm32-timers.h */
+/* include/linux/mfd/stm32-timers.h; PWM setup is U-Boot's (tim_check()) */
 #define TIM_CR1		0x00
 #define TIM_DIER	0x0c
-#define TIM_EGR		0x14
-#define TIM_CCMR1	0x18
-#define TIM_CCMR2	0x1c
-#define TIM_CCER	0x20
 #define TIM_PSC		0x28
 #define TIM_ARR		0x2c
 #define TIM_RCR		0x30
 #define TIM_CCR1	0x34
-#define TIM_BDTR	0x44
 #define TIM_DCR		0x48
 #define TIM_DMAR	0x4c
 #define TIM_CR1_CEN	(1u << 0)
-#define TIM_CR1_ARPE	(1u << 7)
 #define TIM_DIER_UDE	(1u << 8)
-#define TIM_EGR_UG	(1u << 0)
-#define TIM_CCMR_PWM1	((1u << 3) | (6u << 4))	/* OCxPE + PWM mode 1 */
-#define TIM_CCER_INV(n)	(3u << (4 * (n)))	/* CCxE + CCxP: active low */
-#define TIM_BDTR_MOE	(1u << 15)
 /* Burst of 3 transfers (DBL = 2) starting at CCR1 (DBA = offset / 4) */
 #define TIM_DCR_CCR1_3	((2u << 8) | (TIM_CCR1 / 4))
 
@@ -124,25 +116,46 @@
 
 #define STEPS		1024	/* table entries per pattern period */
 #define GAMMA		2.2
-#define PWM_HZ		20000	/* only used if U-Boot left TIM1 stopped */
+#define ARR		10444	/* TIM1 ARR: 208.9 MHz / 20 kHz, PSC 0 */
+#define MAX_MS		3355000u	/* longest period REP can express (STEPS*65536/20k) */
+#define EDGE_MAX_PCT	50	/* longest allowed edge ramp, % of the period */
 #define TIM1_CLK_HZ	208900000ul	/* tim1_k with the syncro clock tree */
 #define CTL_DIR		"/run/led-dma"
 #define CTL_PATH	CTL_DIR "/ctl"
 
-_Static_assert(STEPS * 3 * 4 <= BUF_SIZE, "pattern table is larger than BUF_SIZE");
+_Static_assert(STEPS * 3 * 2 <= BUF_SIZE, "pattern table is larger than BUF_SIZE");
 
-enum shape { SOLID, BREATH, PULSE, BLINK };
-static const char *const shape_names[] = { "solid", "breath", "pulse", "blink" };
+enum shape {
+	SOLID, BLINK, BLINK2, BLINK3, HUE,
+	SEQ,
+};
+static const char *const shape_names[] = {
+	[SOLID] = "solid", [BLINK] = "blink", [BLINK2] = "blink2",
+	[BLINK3] = "blink3", [HUE] = "hue",
+};
+#define NSHAPES	(sizeof(shape_names) / sizeof(*shape_names))
+
+/* One MS:[SHAPE:]COLOR step of a `seq` command */
+struct step {
+	unsigned int ms;
+	unsigned int rgb[3];
+	enum shape shape;	/* SOLID without a SHAPE: prefix */
+};
+
+#define SEQ_MAX	32
 
 struct cmd {
 	enum shape shape;
 	unsigned int rgb[3];
 	unsigned int period_ms;
+	int edge_pct;		/* -1 = use -e */
+	unsigned int nseq;
+	struct step seq[SEQ_MAX];
 };
 
 static volatile uint32_t *tim, *dma, *rcc;
-static volatile void *table;
-static int wide;		/* 32-bit table entries instead of 16-bit */
+static volatile uint16_t *table;
+static double edge = 0.02;	/* edge ramp length, fraction of the period */
 static unsigned long tim_clk;
 
 static uint32_t rd(volatile uint32_t *base, unsigned int off)
@@ -161,111 +174,285 @@ static void die(const char *what)
 	exit(1);
 }
 
-static double smooth(double x)
+static double tri(double x)
 {
-	return x * x * (3 - 2 * x);
+	x -= floor(x);
+	return 1 - fabs(2 * x - 1);
 }
 
-/* Perceived level 0-1 at phase t in [0, 1) */
-static double level(enum shape s, double t)
+/* Channel order in the burst: CCR1 = G, CCR2 = B, CCR3 = R */
+static const int ch_rgb[3] = { 1, 2, 0 };
+
+/* hue rotation: G, B, R start 120 degrees apart */
+static const double phase[3] = { 1 / 3.0, 2 / 3.0, 0 };
+
+/* Per-channel level 0-1 at phase t, for named shapes only (no nested seq) */
+static void envelope(enum shape s, double t, double lv[3])
 {
+	unsigned int i;
+
 	switch (s) {
-	case BREATH:
-		/* 2/7 in, 2/7 out, 3/7 dark: the old led-breathe 2 s + 2 s + 3 s */
-		if (t < 2 / 7.0)
-			return smooth(t * 3.5);
-		if (t < 4 / 7.0)
-			return smooth((4 / 7.0 - t) * 3.5);
-		return 0;
-	case PULSE:
-		return t < 0.1 ? smooth(t * 10) : smooth((1 - t) / 0.9);
+	case HUE:
+		for (i = 0; i < 3; i++)
+			lv[i] = tri(t + phase[i]);
+		break;
 	case BLINK:
-		return t < 0.5;
+		lv[0] = lv[1] = lv[2] = t < 0.5;
+		break;
+	case BLINK2:
+		lv[0] = lv[1] = lv[2] = t < 0.15 || (t >= 0.35 && t < 0.5);
+		break;
+	case BLINK3:
+		lv[0] = lv[1] = lv[2] = t < 0.12 || (t >= 0.24 && t < 0.36) ||
+					   (t >= 0.48 && t < 0.6);
+		break;
 	case SOLID:
 	default:
-		return 1;
+		lv[0] = lv[1] = lv[2] = 1;
+		break;
 	}
+}
+
+/*
+ * Duty 0-1 per burst channel at phase t in [0, 1).
+ * Each seq step plays its shape over its own slice of the period.
+ */
+static void pattern(const struct cmd *c, double t, double v[3])
+{
+	const unsigned int *rgb = c->rgb;
+	enum shape sh = c->shape;
+	double lv[3];
+	unsigned int i;
+
+	if (sh == SEQ) {
+		double pos = t * c->period_ms, acc = 0;
+		unsigned int s;
+
+		for (s = 0; s + 1 < c->nseq && pos >= acc + c->seq[s].ms; s++)
+			acc += c->seq[s].ms;
+		sh = c->seq[s].shape;
+		rgb = c->seq[s].rgb;
+		t = (pos - acc) / c->seq[s].ms;
+	}
+
+	envelope(sh, t, lv);
+	for (i = 0; i < 3; i++)
+		v[i] = pow(lv[i], GAMMA) * rgb[ch_rgb[i]] / 255.0;
+}
+
+static const char *skip_ws(const char *p)
+{
+	while (*p == ' ' || *p == '\t')
+		p++;
+	return p;
+}
+
+/* #rgb or #rrggbb, '#' optional; returns bytes consumed, 0 if malformed */
+static int parse_color(const char *s, unsigned int rgb[3])
+{
+	unsigned int r, g, b;
+	const char *d = s;
+	int n = 0;
+
+	if (*s == '#')
+		s++;
+	while (isxdigit((unsigned char)s[n]))
+		n++;
+	if ((n != 3 && n != 6) || (s[n] && !strchr(" \t", s[n])))
+		return 0;
+	if (n == 3) {
+		if (sscanf(s, "%1x%1x%1x", &r, &g, &b) != 3)
+			return 0;
+		r *= 17;
+		g *= 17;
+		b *= 17;
+	} else if (sscanf(s, "%2x%2x%2x", &r, &g, &b) != 3) {
+		return 0;
+	}
+	rgb[0] = r;
+	rgb[1] = g;
+	rgb[2] = b;
+	return (int)(s - d) + n;
+}
+
+/* Trailing @EDGE, must be the last field */
+static int parse_edge(const char **pp, struct cmd *c)
+{
+	const char *p = *pp;
+	unsigned int pct;
+	int n;
+
+	if (*p != '@' || sscanf(p + 1, "%u%n", &pct, &n) != 1 ||
+	    pct > EDGE_MAX_PCT)
+		return -1;
+	if (*skip_ws(p + 1 + n))
+		return -1;
+	c->edge_pct = pct;
+	*pp = p + 1 + n;
+	return 0;
+}
+
+/* Steps after "seq", sum is the period */
+static int parse_seq(const char *p, struct cmd *c)
+{
+	unsigned int ms, i;
+	int n;
+
+	for (;;) {
+		p = skip_ws(p);
+		if (!*p)
+			break;
+		if (*p == '@') {
+			if (parse_edge(&p, c))
+				return -1;
+			break;
+		}
+		if (c->nseq >= SEQ_MAX)
+			return -1;
+		if (sscanf(p, "%u%n", &ms, &n) != 1 || p[n] != ':')
+			return -1;
+		p += n + 1;
+		if (!ms || ms > MAX_MS)
+			return -1;
+		/* Optional SHAPE: prefix; no shape name is valid hex */
+		c->seq[c->nseq].shape = SOLID;
+		for (i = 0; i < NSHAPES; i++) {
+			size_t l = strlen(shape_names[i]);
+
+			if (!strncmp(p, shape_names[i], l) && p[l] == ':') {
+				c->seq[c->nseq].shape = i;
+				p += l + 1;
+				break;
+			}
+		}
+		n = parse_color(p, c->seq[c->nseq].rgb);
+		if (!n)
+			return -1;
+		p += n;
+		c->seq[c->nseq].ms = ms;
+		c->nseq++;
+	}
+	if (!c->nseq)
+		return -1;
+
+	c->shape = SEQ;
+	c->period_ms = 0;
+	for (i = 0; i < c->nseq; i++)
+		c->period_ms += c->seq[i].ms;
+	return c->period_ms <= MAX_MS ? 0 : -1;
 }
 
 static int parse_cmd(const char *line, struct cmd *c)
 {
-	char shape[16], extra;
+	char shape[16];
+	const char *p;
 	unsigned int i;
 	int n;
 
 	memset(c, 0, sizeof(*c));
 	c->period_ms = 1000;
-	if (sscanf(line, "%15s", shape) != 1)
+	c->edge_pct = -1;
+	if (sscanf(line, "%15s%n", shape, &n) != 1)
 		return -1;
-	if (!strcmp(shape, "off"))
-		return sscanf(line, "%*s %c", &extra) == 1 ? -1 : 0;
+	p = skip_ws(line + n);
 
-	for (i = 0; i < sizeof(shape_names) / sizeof(*shape_names); i++)
+	if (!strcmp(shape, "off"))
+		return *p ? -1 : 0;
+	if (!strcmp(shape, "seq"))
+		return parse_seq(p, c);
+
+	for (i = 0; i < NSHAPES; i++)
 		if (!strcmp(shape, shape_names[i]))
 			break;
-	if (i == sizeof(shape_names) / sizeof(*shape_names))
+	if (i == NSHAPES)
 		return -1;
 	c->shape = i;
 
-	n = sscanf(line, "%*s %u %u %u %u %c", &c->rgb[0], &c->rgb[1],
-		   &c->rgb[2], &c->period_ms, &extra);
-	if (n != 3 && n != 4)
+	n = parse_color(p, c->rgb);
+	if (!n)
 		return -1;
-	if (c->period_ms < 1 || c->period_ms > 3600000)
-		return -1;
-	for (i = 0; i < 3; i++)
-		if (c->rgb[i] > 255)
+	p = skip_ws(p + n);
+	if (*p && *p != '@') {
+		if (sscanf(p, "%u%n", &c->period_ms, &n) != 1)
 			return -1;
-	return 0;
+		p = skip_ws(p + n);
+	}
+	if (*p && parse_edge(&p, c))
+		return -1;
+	return c->period_ms >= 1 && c->period_ms <= MAX_MS ? 0 : -1;
 }
 
-static void put(unsigned int i, uint32_t val)
+/* duty[step * 3 + burst channel] */
+static double duty[STEPS * 3];
+
+/*
+ * Build duty[] from the envelopes, then slew-limit edges to 1/(edge*STEPS)
+ * per step. Two passes, since the table wraps.
+ */
+static void fill(const struct cmd *c)
 {
-	if (wide)
-		((volatile uint32_t *)table)[i] = val;
-	else
-		((volatile uint16_t *)table)[i] = val > 0xffff ? 0xffff : val;
+	double v[3], md, ramp;
+	unsigned int i, k, pass;
+
+	for (i = 0; i < STEPS; i++) {
+		pattern(c, (double)i / STEPS, v);
+		for (k = 0; k < 3; k++)
+			duty[i * 3 + k] = v[k];
+	}
+
+	if ((ramp = c->edge_pct < 0 ? edge : c->edge_pct / 100.0) <= 0)
+		return;
+
+	md = 1.0 / (ramp * STEPS);
+	for (pass = 0; pass < 2; pass++)
+		for (i = 0; i < STEPS; i++) {
+			unsigned int prev = (i + STEPS - 1) % STEPS;
+
+			for (k = 0; k < 3; k++) {
+				double d = duty[i * 3 + k] - duty[prev * 3 + k];
+
+				if (d > md)
+					duty[i * 3 + k] = duty[prev * 3 + k] + md;
+				else if (d < -md)
+					duty[i * 3 + k] = duty[prev * 3 + k] - md;
+			}
+		}
 }
 
 /*
- * Write the pattern into the table so entry `start` (the next one DMA reads)
- * plays the phase whose brightness is closest to `cur` (0-1 duty of the
- * brightest channel now). Writing forward from `start` stays ahead of the DMA
- * (one entry per step, milliseconds apart), so the switch is a single clean
- * jump at `start`, and the phase match makes that jump small.
+ * Write duty[] into the table from `start` onward, ahead of the DMA. `start`
+ * gets the phase closest to `cur`, the brightest channel's duty now, to keep
+ * the jump small. seq starts at its first step.
  */
-static void build(const struct cmd *c, uint32_t arr, unsigned int start, double cur)
+static void emit(const struct cmd *c, unsigned int start, double cur, uint32_t arr)
 {
-	/* Channel order in the burst: CCR1 = G, CCR2 = B, CCR3 = R */
-	static const int ch_rgb[3] = { 1, 2, 0 };
-	static double duty[STEPS];
-	unsigned int i, k, best = 0, peak = 0;
+	unsigned int i, k, best = 0;
 	double err, best_err = 2;
 
-	for (i = 0; i < 3; i++)
-		if (c->rgb[i] > peak)
-			peak = c->rgb[i];
+	if (c->shape != SEQ)
+		for (i = 0; i < STEPS; i++) {
+			double mx = 0;
 
-	for (i = 0; i < STEPS; i++) {
-		duty[i] = pow(level(c->shape, (double)i / STEPS), GAMMA);
-		err = fabs(duty[i] * peak / 255 - cur);
-		if (err < best_err) {
-			best_err = err;
-			best = i;
+			for (k = 0; k < 3; k++)
+				if (duty[i * 3 + k] > mx)
+					mx = duty[i * 3 + k];
+			if ((err = fabs(mx - cur)) < best_err) {
+				best_err = err;
+				best = i;
+			}
 		}
-	}
 
 	for (k = 0; k < STEPS; k++) {
 		unsigned int e = (start + k) % STEPS;
-		double d = duty[(best + k) % STEPS];
+		const double *d = &duty[((best + k) % STEPS) * 3];
 
 		for (i = 0; i < 3; i++)
-			put(e * 3 + i, lround(d * c->rgb[ch_rgb[i]] / 255 * (arr + 1)));
+			table[e * 3 + i] = lround(d[i] * (arr + 1));
 	}
 	__sync_synchronize();
 }
 
-/* Repetition count so STEPS updates span the pattern period */
+/* Repetition count for STEPS updates to span the pattern period */
 static uint32_t rep_for(const struct cmd *c, uint32_t psc, uint32_t arr)
 {
 	double pwm_hz = (double)tim_clk / ((psc + 1.0) * (arr + 1.0));
@@ -308,51 +495,45 @@ static unsigned int next_entry(void)
 {
 	uint32_t done = 3 * STEPS - rd(dma, DMA_S0NDTR);
 
-	return (done % (3 * STEPS) / 3 + 1) % STEPS;
-}
-
-static void apply(const struct cmd *c, unsigned int start)
-{
-	build(c, rd(tim, TIM_ARR), start, current_level());
-	/* RCR is preloaded: the new step rate starts at the next update */
-	wr(tim, TIM_RCR, rep_for(c, rd(tim, TIM_PSC), rd(tim, TIM_ARR)));
+	return (done / 3 + 1) % STEPS;
 }
 
 /*
- * Normally U-Boot left the PWM running; otherwise start it dark
- * Pins are only muxed by U-Boot, this path assumes pwm-leds setup is complete
+ * Rebuild the table from `c` and set the step rate. With `live`, match the
+ * running stream's phase. Sample it after fill() (longer than one step).
  */
-static void tim_start_if_stopped(void)
+static void seed(const struct cmd *c, int live)
 {
-	uint32_t total, psc;
-	unsigned int i;
+	uint32_t arr = rd(tim, TIM_ARR);
+	unsigned int start;
+	double cur;
 
-	if ((rd(tim, TIM_CR1) & TIM_CR1_CEN) && rd(tim, TIM_ARR))
-		return;
+	fill(c);
+	start = live ? next_entry() : 0;
+	/* Start with the current the as last value left in TIM1 */
+	cur = current_level();
+	emit(c, start, cur, arr);
+	/* RCR is preloaded: the new step rate starts at the next update */
+	wr(tim, TIM_RCR, rep_for(c, rd(tim, TIM_PSC), arr));
+}
 
-	total = tim_clk / PWM_HZ;
-	psc = (total - 1) / 65536;
-	wr(tim, TIM_CR1, TIM_CR1_ARPE);
-	wr(tim, TIM_PSC, psc);
-	wr(tim, TIM_ARR, total / (psc + 1) - 1);
-	for (i = 0; i < 3; i++)
-		wr(tim, TIM_CCR1 + 4 * i, 0);
-	wr(tim, TIM_CCMR1, TIM_CCMR_PWM1 | TIM_CCMR_PWM1 << 8);
-	wr(tim, TIM_CCMR2, TIM_CCMR_PWM1);
-	wr(tim, TIM_CCER, TIM_CCER_INV(0) | TIM_CCER_INV(1) | TIM_CCER_INV(2));
-	wr(tim, TIM_BDTR, rd(tim, TIM_BDTR) | TIM_BDTR_MOE);
-	wr(tim, TIM_EGR, TIM_EGR_UG);
-	wr(tim, TIM_CR1, TIM_CR1_ARPE | TIM_CR1_CEN);
-	fprintf(stderr, "led-dma: TIM1 was stopped, started at %d Hz\n", PWM_HZ);
+/* Verify U-Boot muxes the pins. Without its PWM there is no LED! */
+static void tim_check(void)
+{
+	if (!(rd(tim, TIM_CR1) & TIM_CR1_CEN) || !rd(tim, TIM_ARR)) {
+		fprintf(stderr,
+			"led-dma: TIM1 not running; U-Boot must leave the PWM on\n");
+		exit(1);
+	}
 }
 
 static uint32_t scr_cfg(void)
 {
 	return DMA_SCR_M2P | DMA_SCR_CIRC | DMA_SCR_MINC |
-	       DMA_SCR_SIZE(wide ? 2u : 1u) | DMA_SCR_PL_HIGH;
+	       DMA_SCR_SIZE(1) | DMA_SCR_PL_HIGH;
 }
 
-/* A previous instance's stream: keep it running and just rewrite the table */
+/* True if a previous instance's stream is still running */
 static int dma_running(void)
 {
 	return rd(dma, DMA_S0CR) == (scr_cfg() | DMA_SCR_EN) &&
@@ -367,7 +548,7 @@ static void dma_start(const struct cmd *c)
 {
 	int i;
 
-	tim_start_if_stopped();
+	tim_check();
 
 	wr(tim, TIM_DIER, rd(tim, TIM_DIER) & ~TIM_DIER_UDE);
 	wr(dma, DMA_S0CR, 0);
@@ -378,8 +559,8 @@ static void dma_start(const struct cmd *c)
 		}
 	wr(dma, DMA_LIFCR, DMA_S0_FLAGS);
 
-	/* Table first: the first burst seeds from entry 0 */
-	apply(c, 0);
+	/* Fill the table first */
+	seed(c, 0);
 
 	wr(dma, DMA_S0PAR, TIM1_BASE + TIM_DMAR);
 	wr(dma, DMA_S0M0AR, BUF_BASE);
@@ -392,7 +573,16 @@ static void dma_start(const struct cmd *c)
 	wr(tim, TIM_DIER, rd(tim, TIM_DIER) | TIM_DIER_UDE);
 }
 
-static volatile uint32_t *map(int fd, off_t base, size_t len)
+/* Adopt a running stream, else start one (also after a DMA error clears EN) */
+static void run(const struct cmd *c)
+{
+	if (dma_running())
+		seed(c, 1);
+	else
+		dma_start(c);
+}
+
+static volatile void *map(int fd, off_t base, size_t len)
 {
 	void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base);
 
@@ -409,23 +599,33 @@ static void handle(const char *line)
 		fprintf(stderr, "led-dma: bad command: %s\n", line);
 		return;
 	}
-	apply(&c, next_entry());
+	run(&c);
+}
+
+/* Copy a complete line into `last`; 1 if copied */
+static int capture(char *last, const char *acc, size_t len, int drop)
+{
+	if (!len || drop)
+		return 0;
+	memcpy(last, acc, len);
+	last[len] = '\0';
+	return 1;
 }
 
 /* Mailbox FIFO: drain everything pending, act on the last line only */
 static void serve(void)
 {
-	char chunk[512], acc[128], last[128];
+	char chunk[512], acc[1024], last[1024];
 	size_t len = 0;
 	ssize_t n, i;
-	int fd, got;
+	int fd, got, drop;
 
 	if (mkdir(CTL_DIR, 0755) && errno != EEXIST)
 		die(CTL_DIR);
 	unlink(CTL_PATH);
 	if (mkfifo(CTL_PATH, 0620))
 		die(CTL_PATH);
-	/* O_RDWR keeps a writer open, so poll never sees a hangup */
+	/* O_RDWR holds a writer open, poll then never sees a hangup */
 	fd = open(CTL_PATH, O_RDWR | O_NONBLOCK);
 	if (fd < 0)
 		die(CTL_PATH);
@@ -439,29 +639,26 @@ static void serve(void)
 			die("poll");
 		}
 		got = 0;
+		drop = 0;
 		while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
 			for (i = 0; i < n; i++) {
 				if (chunk[i] != '\n') {
-					/* Overlong lines truncate and then fail to parse */
+					/* Overlong lines are dropped, not truncated */
 					if (len < sizeof(acc) - 1)
 						acc[len++] = chunk[i];
+					else
+						drop = 1;
 					continue;
 				}
-				if (len) {
-					memcpy(last, acc, len);
-					last[len] = '\0';
-					got = 1;
-				}
+				got |= capture(last, acc, len, drop);
 				len = 0;
+				drop = 0;
 			}
 		}
-		/* Writes up to PIPE_BUF are atomic: a leftover is a final line without \n */
-		if (len) {
-			memcpy(last, acc, len);
-			last[len] = '\0';
-			got = 1;
-			len = 0;
-		}
+		/* Writes up to PIPE_BUF are atomic. A leftover is a final line without \n. */
+		got |= capture(last, acc, len, drop);
+		len = 0;
+		drop = 0;
 		if (got)
 			handle(last);
 	}
@@ -470,46 +667,52 @@ static void serve(void)
 /* Host-side check: print the table for a command without touching hardware */
 static int dump(const struct cmd *c)
 {
-	uint32_t total = tim_clk / PWM_HZ, psc = (total - 1) / 65536;
-	uint32_t arr = total / (psc + 1) - 1;
 	unsigned int i;
 
-	table = calloc(3 * STEPS, sizeof(uint32_t));
+	table = calloc(3 * STEPS, sizeof(*table));
 	if (!table)
 		die("calloc");
-	wide = 1;
-	build(c, arr, 0, 0);
-	printf("# arr %u rep %u\n", arr, rep_for(c, psc, arr));
+	fill(c);
+	emit(c, 0, 0, ARR);
+	printf("# arr %u rep %u\n", ARR, rep_for(c, 0, ARR));
 	for (i = 0; i < 3 * STEPS; i += 3)
-		printf("%u %u %u\n", ((uint32_t *)table)[i + 2],
-		       ((uint32_t *)table)[i], ((uint32_t *)table)[i + 1]);
+		printf("%u %u %u\n", table[i + 2], table[i], table[i + 1]);
 	return 0;
 }
 
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: led-dma [-w] [-k TIM1_HZ] [-d] [COMMAND]\n"
-		"  -w  32-bit DMA transfers (default 16-bit)\n"
+		"usage: led-dma [-k TIM1_HZ] [-e PCT] [-d] [COMMAND]\n"
 		"  -k  TIM1 kernel clock (default: debugfs, else %lu)\n"
+		"  -e  ramp edges over PCT%% of the period (default: 2, 0 = hard)\n"
 		"  -d  print the table (R G B per step) for COMMAND and exit\n"
-		"COMMAND: off | solid|breath|pulse|blink R G B [MS]\n"
+		"COMMAND: off | solid|blink|blink2|blink3|hue COLOR [MS] [@EDGE%%]\n"
+		"         seq MS:[SHAPE:]COLOR [...] [@EDGE%%]\n"
+		"COLOR: #rgb or #rrggbb, e.g. blink #c8c8c8 7000 @40\n"
+		"EDGE:  edge ramp in %% of the period (0-%d)\n"
 		"then reads the same commands from " CTL_PATH "\n",
-		TIM1_CLK_HZ);
+		TIM1_CLK_HZ, EDGE_MAX_PCT);
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
-	const char *boot = "breath 200 200 200 7000";
+	const char *boot = "blink #c8c8c8 7000 @40";
 	struct cmd c;
 	int opt, do_dump = 0, fd;
 
-	while ((opt = getopt(argc, argv, "wk:d")) != -1) {
+	while ((opt = getopt(argc, argv, "k:e:d")) != -1) {
 		switch (opt) {
-		case 'w':
-			wide = 1;
+		case 'e': {
+			char *end;
+
+			edge = strtod(optarg, &end) / 100;
+			if (end == optarg || *end || edge < 0 ||
+			    edge > EDGE_MAX_PCT / 100.0)
+				usage();
 			break;
+		}
 		case 'k':
 			tim_clk = strtoul(optarg, NULL, 0);
 			if (!tim_clk)
@@ -535,7 +738,6 @@ int main(int argc, char **argv)
 		return dump(&c);
 	}
 	read_clk();
-
 	fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0)
 		die("/dev/mem");
@@ -549,10 +751,6 @@ int main(int argc, char **argv)
 	/* DMAMUX1 may be runtime-suspended; clock it for the C8CR write */
 	wr(rcc, RCC_MP_AHB2ENSETR, RCC_DMA2EN | RCC_DMAMUX1EN);
 
-	if (dma_running())
-		apply(&c, next_entry());
-	else
-		dma_start(&c);
-
+	run(&c);
 	serve();
 }
