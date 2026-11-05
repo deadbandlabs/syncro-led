@@ -4,6 +4,8 @@
 Description=Syncro RGB status LED pattern engine (TIM1 + DMA)
 # Needs only /dev/mem: start as early as pid1 can
 DefaultDependencies=no
+# Incompatible with consent session U-Boot using fixed gpio-leds
+ConditionKernelCommandLine=!dbl.consent=1
 After=systemd-journald.socket
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
