@@ -47,7 +47,6 @@ check: led-dma.c
 
 install: led-dma
 	install -Dm755 led-dma $(DESTDIR)/usr/bin/led-dma
-	install -Dm644 led-dma.service $(DESTDIR)/usr/lib/systemd/system/led-dma.service
 
 clean:
 	$(RM) led-dma led-dma-host

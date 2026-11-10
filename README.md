@@ -52,9 +52,9 @@ echo 'seq 2000:hue:#ff00ff 2000:hue:#00ffff' > /run/led-dma/ctl
 
 Colors are `#rgb` or `#rrggbb` (`#` optional). The period defaults to 1000 ms if omitted.
 
-At startup the daemon plays `blink #c8c8c8 7000 @40`, or the command given as its
-argument (e.g. `led-dma 'solid #000040'`). The last pattern keeps running after the
-daemon exits, until it is cleared or the board resets.
+At startup the daemon plays the command given as its argument (e.g.
+`led-dma 'solid #000040'`), else keeps the current LED state. The last pattern keeps
+running after the daemon exits, until it is cleared or the board resets.
 
 `led-dma -d COMMAND` prints the table without touching hardware.
 `-k TIM1_HZ` overrides the TIM1 kernel clock (read from debugfs by default).

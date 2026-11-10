@@ -691,14 +691,15 @@ static void usage(void)
 		"         seq MS:[SHAPE:]COLOR [...] [@EDGE%%]\n"
 		"COLOR: #rgb or #rrggbb, e.g. blink #c8c8c8 7000 @40\n"
 		"EDGE:  edge ramp in %% of the period (0-%d)\n"
-		"then reads the same commands from " CTL_PATH "\n",
+		"Plays COMMAND (else keeps the current LED state), then reads\n"
+		"the same commands from " CTL_PATH "\n",
 		TIM1_CLK_HZ, EDGE_MAX_PCT);
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
-	const char *boot = "blink #c8c8c8 7000 @40";
+	const char *boot = NULL;
 	struct cmd c;
 	int opt, do_dump = 0, fd;
 
@@ -729,7 +730,9 @@ int main(int argc, char **argv)
 		usage();
 	if (optind < argc)
 		boot = argv[optind];
-	if (parse_cmd(boot, &c)) {
+	if (do_dump && !boot)
+		usage();
+	if (boot && parse_cmd(boot, &c)) {
 		fprintf(stderr, "led-dma: bad command: %s\n", boot);
 		usage();
 	}
@@ -751,6 +754,7 @@ int main(int argc, char **argv)
 	/* DMAMUX1 may be runtime-suspended; clock it for the C8CR write */
 	wr(rcc, RCC_MP_AHB2ENSETR, RCC_DMA2EN | RCC_DMAMUX1EN);
 
-	run(&c);
+	if (boot)
+		run(&c);
 	serve();
 }
