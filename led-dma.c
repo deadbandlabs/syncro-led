@@ -386,29 +386,31 @@ static int parse_cmd(const char *line, struct cmd *c)
 static double duty[STEPS * 3];
 
 /*
- * Build duty[] from the envelopes, then slew-limit edges to 1/(edge*STEPS)
- * per step. Two passes, since the table wraps.
+ * Build duty[] from the envelopes, then slew-limit edges to peak/(edge*STEPS)
  */
 static void fill(const struct cmd *c)
 {
-	double v[3], md, ramp;
+	double v[3], pk[3] = { 0, 0, 0 }, ramp;
 	unsigned int i, k, pass;
 
 	for (i = 0; i < STEPS; i++) {
 		pattern(c, (double)i / STEPS, v);
-		for (k = 0; k < 3; k++)
+		for (k = 0; k < 3; k++) {
 			duty[i * 3 + k] = v[k];
+			if (v[k] > pk[k])
+				pk[k] = v[k];
+		}
 	}
 
 	if ((ramp = c->edge_pct < 0 ? edge : c->edge_pct / 100.0) <= 0)
 		return;
 
-	md = 1.0 / (ramp * STEPS);
 	for (pass = 0; pass < 2; pass++)
 		for (i = 0; i < STEPS; i++) {
 			unsigned int prev = (i + STEPS - 1) % STEPS;
 
 			for (k = 0; k < 3; k++) {
+				double md = pk[k] / (ramp * STEPS);
 				double d = duty[i * 3 + k] - duty[prev * 3 + k];
 
 				if (d > md)
